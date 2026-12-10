@@ -7,8 +7,8 @@
 struct MatchResult {
     CString type;
     CString value;
-    int position;
-    int length;
+    int position = 0;
+    int length = 0;
 };
 
 class CDetector {

@@ -1,4 +1,4 @@
-﻿
+﻿	
 // ConfidentialDetectorDlg.h: файл заголовка
 //
 
@@ -35,6 +35,7 @@ protected:
 	afx_msg void OnBnClickedButton2();
 	afx_msg void OnBnClickedButton3();
 	afx_msg void OnBnClickedButtonSave();
+	afx_msg void OnBnClickedButtonHistory();
 	//afx_msg void OnEnChangeEdit1();
 	DECLARE_MESSAGE_MAP()
 
@@ -42,5 +43,8 @@ public:
 	CEdit m_editText;
 	CListBox m_listResults;
 private:
-	std::vector<MatchResult> m_lastMatches;  
+	std::vector<MatchResult> m_lastMatches;
+	CString m_currentFileName;
+public:
+	afx_msg void OnEnChangeEdit1();
 };

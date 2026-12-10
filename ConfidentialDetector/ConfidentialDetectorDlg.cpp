@@ -8,8 +8,8 @@
 #include "afxdialogex.h"
 #include <fstream>
 #include <sstream>
-#include "Detector.h"        
-
+#include <regex>
+#include "Detector.h"
 
 #ifdef _DEBUG
 #define new DEBUG_NEW
@@ -63,7 +63,9 @@ BEGIN_MESSAGE_MAP(CConfidentialDetectorDlg, CDialogEx)
     ON_BN_CLICKED(IDC_BUTTON2, &CConfidentialDetectorDlg::OnBnClickedButton2)
     ON_BN_CLICKED(IDC_BUTTON3, &CConfidentialDetectorDlg::OnBnClickedButton3)
     ON_BN_CLICKED(IDC_BUTTON_SAVE, &CConfidentialDetectorDlg::OnBnClickedButtonSave)
+    ON_BN_CLICKED(IDC_BUTTON_HISTORY, &CConfidentialDetectorDlg::OnBnClickedButtonHistory)
 END_MESSAGE_MAP()
+
 
 BOOL CConfidentialDetectorDlg::OnInitDialog()
 {
@@ -72,8 +74,7 @@ BOOL CConfidentialDetectorDlg::OnInitDialog()
     if (pSysMenu != nullptr)
     {
         CString strAboutMenu;
-        strAboutMenu.LoadString(IDS_ABOUTBOX);
-        if (!strAboutMenu.IsEmpty())
+        if (strAboutMenu.LoadString(IDS_ABOUTBOX) && !strAboutMenu.IsEmpty())
         {
             pSysMenu->AppendMenu(MF_SEPARATOR);
             pSysMenu->AppendMenu(MF_STRING, IDM_ABOUTBOX, strAboutMenu);
@@ -122,28 +123,82 @@ HCURSOR CConfidentialDetectorDlg::OnQueryDragIcon()
     return static_cast<HCURSOR>(m_hIcon);
 }
 
+// Кнопка «Проверить»
+// Кнопка «Проверить»
 void CConfidentialDetectorDlg::OnBnClickedButton1()
 {
-    // Получаем текст из поля ввода
     CString strText;
     m_editText.GetWindowText(strText);
 
-    // Проверяем, что текст не пустой
     if (strText.IsEmpty())
     {
         MessageBox(L"Введите текст для анализа!", L"Предупреждение", MB_OK | MB_ICONWARNING);
         return;
     }
 
-    // Очищаем список результатов
     m_listResults.ResetContent();
 
-    // Создаем детектор и ищем данные
+    // 1. Поиск по встроенным регулярным выражениям (CDetector)
     CDetector detector;
-
-    // ГЛАВНОЕ ИСПРАВЛЕНИЕ: сохраняем в m_lastMatches, а не в matches
     m_lastMatches = detector.FindConfidentialData(strText);
 
+    // 2. Поиск по регулярным выражениям, загруженным из РЕД Базы Данных (таблица TEMPLATES)
+    int dbTemplateCount = 0;
+    try {
+        CDatabase db;
+        db.OpenEx(_T("DSN=ConfDB_DSN;UID=SYSDBA;PWD=123;"), CDatabase::noOdbcDialog);
+
+        CRecordset rs(&db);
+        rs.Open(CRecordset::forwardOnly,
+            _T("SELECT id_template, name, CAST(content AS VARCHAR(500)) FROM TEMPLATES"));
+
+        std::wstring wText(strText.GetString());
+
+        while (!rs.IsEOF()) {
+            CString strId, strName, strContent;
+            rs.GetFieldValue((short)0, strId);
+            rs.GetFieldValue((short)1, strName);
+            rs.GetFieldValue((short)2, strContent);
+
+            strName.Trim();
+            strContent.Trim();
+
+            if (!strContent.IsEmpty()) {
+                try {
+                    std::wregex dbRegex(strContent.GetString(), std::regex_constants::icase);
+                    auto words_begin = std::wsregex_iterator(wText.begin(), wText.end(), dbRegex);
+                    auto words_end = std::wsregex_iterator();
+
+                    for (std::wsregex_iterator i = words_begin; i != words_end; ++i) {
+                        std::wsmatch match = *i;
+                        MatchResult dbMatch;
+                        dbMatch.type = L"Шаблон БД: " + strName;
+                        dbMatch.value = match.str().c_str();
+                        dbMatch.position = static_cast<int>(match.position());
+                        dbMatch.length = static_cast<int>(match.length());
+
+                        m_lastMatches.push_back(dbMatch);
+                        dbTemplateCount++;
+                    }
+                }
+                catch (const std::regex_error& regEx) {
+                    CString errMsg;
+                    errMsg.Format(L"Ошибка RegEx в шаблоне БД '%s' (%s): %S",
+                        (LPCTSTR)strName, (LPCTSTR)strContent, regEx.what());
+                    MessageBox(errMsg, L"Ошибка шаблона БД", MB_OK | MB_ICONWARNING);
+                }
+            }
+            rs.MoveNext();
+        }
+        rs.Close();
+        db.Close();
+    }
+    catch (CDBException* e) {
+        MessageBox(e->m_strError, L"Ошибка ODBC при чтении TEMPLATES", MB_OK | MB_ICONERROR);
+        e->Delete();
+    }
+
+    // 3. Отображение результатов
     if (m_lastMatches.empty())
     {
         m_listResults.AddString(L"Конфиденциальные данные не найдены.");
@@ -151,7 +206,6 @@ void CConfidentialDetectorDlg::OnBnClickedButton1()
     }
     else
     {
-        // Подсчет по типам
         int cardCount = 0, passportCount = 0, contractCount = 0;
 
         for (const auto& m : m_lastMatches)
@@ -161,13 +215,12 @@ void CConfidentialDetectorDlg::OnBnClickedButton1()
             else if (m.type == L"Номер договора") contractCount++;
         }
 
-        // Заголовок
         CString header;
         header.Format(L"========== ДЕТАЛЬНЫЙ АНАЛИЗ ==========");
         m_listResults.AddString(header);
 
         CString stats;
-        stats.Format(L"Всего найдено: %d совпадений", m_lastMatches.size());
+        stats.Format(L"Всего найдено: %d совпадений", (int)m_lastMatches.size());
         m_listResults.AddString(stats);
 
         stats.Format(L"Банковские карты: %d", cardCount);
@@ -176,6 +229,8 @@ void CConfidentialDetectorDlg::OnBnClickedButton1()
         m_listResults.AddString(stats);
         stats.Format(L"Номера договоров: %d", contractCount);
         m_listResults.AddString(stats);
+        stats.Format(L"Совпадений с шаблонами БД: %d", dbTemplateCount);
+        m_listResults.AddString(stats);
 
         m_listResults.AddString(L"");
         m_listResults.AddString(L"----------------------------------------");
@@ -183,7 +238,6 @@ void CConfidentialDetectorDlg::OnBnClickedButton1()
         m_listResults.AddString(L"Найденные данные:");
         m_listResults.AddString(L"");
 
-        // Выводим банковские карты
         if (cardCount > 0) {
             m_listResults.AddString(L"【 БАНКОВСКИЕ КАРТЫ 】");
             int num = 1;
@@ -198,7 +252,6 @@ void CConfidentialDetectorDlg::OnBnClickedButton1()
             m_listResults.AddString(L"");
         }
 
-        // Выводим паспортные данные
         if (passportCount > 0) {
             m_listResults.AddString(L"【 ПАСПОРТНЫЕ ДАННЫЕ 】");
             int num = 1;
@@ -213,7 +266,6 @@ void CConfidentialDetectorDlg::OnBnClickedButton1()
             m_listResults.AddString(L"");
         }
 
-        // Выводим номера договоров
         if (contractCount > 0) {
             m_listResults.AddString(L"【 НОМЕРА ДОГОВОРОВ 】");
             int num = 1;
@@ -228,30 +280,49 @@ void CConfidentialDetectorDlg::OnBnClickedButton1()
             m_listResults.AddString(L"");
         }
 
-        // Показываем предупреждение
+        if (dbTemplateCount > 0) {
+            m_listResults.AddString(L"【 ШАБЛОНЫ ИЗ БД (TEMPLATES) 】");
+            int num = 1;
+            for (const auto& m : m_lastMatches) {
+                if (m.type.Find(L"Шаблон БД:") == 0) {
+                    CString item;
+                    item.Format(L"  %d. [%s] %s (позиция: %d, длина: %d)",
+                        num++, (LPCTSTR)m.type, (LPCTSTR)m.value, m.position, m.length);
+                    m_listResults.AddString(item);
+                }
+            }
+            m_listResults.AddString(L"");
+        }
+
         CString message;
-        message.Format(L"Обнаружено %d конфиденциальных данных!\n\n"
-            L"Карты: %d, Паспорта: %d, Договоры: %d",
-            m_lastMatches.size(), cardCount, passportCount, contractCount);
+        message.Format(L"Обнаружено %d конфиденциальных фрагментов!\n\n"
+            L"Карты: %d, Паспорта: %d, Договоры: %d, Шаблоны БД: %d",
+            (int)m_lastMatches.size(), cardCount, passportCount, contractCount, dbTemplateCount);
         MessageBox(message, L"ВНИМАНИЕ!", MB_OK | MB_ICONWARNING);
     }
 }
 
+// Кнопка «Загрузить из файла»
 void CConfidentialDetectorDlg::OnBnClickedButton2()
 {
     CFileDialog dlg(TRUE, L"txt", NULL, OFN_HIDEREADONLY | OFN_OVERWRITEPROMPT,
         L"Текстовые файлы (*.txt)|*.txt|Все файлы (*.*)|*.*||");
     if (dlg.DoModal() == IDOK) {
         CString filePath = dlg.GetPathName();
+        m_currentFileName = dlg.GetFileName();
         std::ifstream file(CW2A(filePath), std::ios::binary);
         if (file.is_open()) {
             std::stringstream buffer;
             buffer << file.rdbuf();
             std::string content = buffer.str();
-            m_editText.SetWindowTextW(CA2W(content.c_str(), CP_UTF8));
             file.close();
 
-            // Прокрутка в конец текста
+            CString wContent = CA2W(content.c_str(), CP_UTF8);
+            wContent.Replace(L"\r\n", L"\n");
+            wContent.Replace(L"\n", L"\r\n");
+
+            m_editText.SetWindowTextW(wContent);
+
             int nLength = m_editText.GetWindowTextLengthW();
             m_editText.SetSel(nLength, nLength);
         }
@@ -261,12 +332,16 @@ void CConfidentialDetectorDlg::OnBnClickedButton2()
     }
 }
 
+// Кнопка «Очистить»
 void CConfidentialDetectorDlg::OnBnClickedButton3()
 {
     m_editText.SetWindowTextW(L"");
     m_listResults.ResetContent();
     m_lastMatches.clear();
+    m_currentFileName.Empty();
 }
+
+// Кнопка «Сохранить результат»
 void CConfidentialDetectorDlg::OnBnClickedButtonSave()
 {
     if (m_lastMatches.empty()) {
@@ -290,12 +365,10 @@ void CConfidentialDetectorDlg::OnBnClickedButtonSave()
         m_editText.GetWindowText(strText);
 
         if (file != nullptr) {
-
             fwprintf(file, L"=== РЕЗУЛЬТАТЫ ПРОВЕРКИ КОНФИДЕНЦИАЛЬНЫХ ДАННЫХ ===\n");
 
             CTime now = CTime::GetCurrentTime();
             fwprintf(file, L"Дата и время: %s\n", now.Format(L"%d.%m.%Y %H:%M:%S").GetString());
-
             fwprintf(file, L"Всего найдено совпадений: %d\n", (int)m_lastMatches.size());
             fwprintf(file, L"===================================================\n\n");
 
@@ -325,7 +398,7 @@ void CConfidentialDetectorDlg::OnBnClickedButtonSave()
             return;
         }
 
-        // 2. Запись во все 6 таблиц РЕД Базы Данных с вызовом хранимой процедуры
+        // 2. Запись в РЕД Базу Данных с вызовом хранимой процедуры
         bool dbSuccess = false;
         CString dbErrorText;
 
@@ -334,14 +407,19 @@ void CConfidentialDetectorDlg::OnBnClickedButtonSave()
             db.OpenEx(_T("DSN=ConfDB_DSN;UID=SYSDBA;PWD=123;"), CDatabase::noOdbcDialog);
 
             // А. Сохраняем проверяемый текст в таблицу documents
+            CString docTitle = m_currentFileName.IsEmpty() ? _T("Ручной ввод текста") : m_currentFileName;
             CString safeContent = strText;
             safeContent.Replace(_T("'"), _T("''"));
             if (safeContent.GetLength() > 2000) safeContent = safeContent.Left(2000);
 
+            docTitle.Replace(_T("'"), _T("''"));
+            if (docTitle.GetLength() > 95) docTitle = docTitle.Left(95);
+
             CString sqlDoc;
-            sqlDoc.Format(_T("INSERT INTO documents (title, content, source, author_id) VALUES ('Проверка текста', '%s', 'manual', 1)"),
-                (LPCTSTR)safeContent);
+            sqlDoc.Format(_T("INSERT INTO documents (title, content, source, author_id) VALUES ('%s', '%s', '%s', 1)"),
+                (LPCTSTR)docTitle, (LPCTSTR)safeContent, m_currentFileName.IsEmpty() ? _T("manual") : _T("file"));
             db.ExecuteSQL(sqlDoc);
+
 
             // Получаем ID только что добавленного документа
             int docId = 1;
@@ -356,7 +434,7 @@ void CConfidentialDetectorDlg::OnBnClickedButtonSave()
                 rsDoc.Close();
             }
 
-            // Б. Вызываем хранимую процедуру SP_REGISTER_CHECK (создаёт запись в checks и запускает триггер TRG_CHECKS_AUDIT)
+            // Б. Вызываем хранимую процедуру SP_REGISTER_CHECK
             int checkId = 1;
             {
                 CString sqlProc;
@@ -371,7 +449,7 @@ void CConfidentialDetectorDlg::OnBnClickedButtonSave()
                 rsCheck.Close();
             }
 
-            // В. Сохраняем каждый найденный фрагмент в detected_fragments с привязкой к шаблону (templates)
+            // В. Сохраняем каждый найденный фрагмент в detected_fragments
             for (const auto& m : m_lastMatches) {
                 CString safeType = m.type;
                 CString safeValue = m.value;
@@ -380,11 +458,10 @@ void CConfidentialDetectorDlg::OnBnClickedButtonSave()
                 if (safeType.GetLength() > 28) safeType = safeType.Left(28);
                 if (safeValue.GetLength() > 95) safeValue = safeValue.Left(95);
 
-                // Определяем ID эталонного шаблона из таблицы templates
                 CString strTemplateId = _T("NULL");
-                if (m.type == L"Банковская карта") strTemplateId = _T("1");
-                else if (m.type == L"Паспортные данные") strTemplateId = _T("2");
-                else if (m.type == L"Номер договора") strTemplateId = _T("3");
+                if (m.type == L"Банковская карта" || m.type.Find(L"Банковская карта") != -1) strTemplateId = _T("1");
+                else if (m.type == L"Паспортные данные" || m.type.Find(L"Паспорт") != -1) strTemplateId = _T("2");
+                else if (m.type == L"Номер договора" || m.type.Find(L"договор") != -1) strTemplateId = _T("3");
 
                 CString sqlFrag;
                 sqlFrag.Format(_T("INSERT INTO detected_fragments (check_id, fragment_type, frag_value, frag_position, frag_length, matched_template_id) VALUES (%d, '%s', '%s', %d, %d, %s)"),
@@ -415,5 +492,92 @@ void CConfidentialDetectorDlg::OnBnClickedButtonSave()
     }
 }
 
+void CConfidentialDetectorDlg::OnBnClickedButtonHistory()
+{
+    m_listResults.ResetContent();
+    m_lastMatches.clear();
 
+    try {
+        CDatabase db;
+        db.OpenEx(_T("DSN=ConfDB_DSN;UID=SYSDBA;PWD=123;"), CDatabase::noOdbcDialog);
+
+        m_listResults.AddString(L"========== ИСТОРИЯ ПРОВЕРОК ИЗ РЕД БД ==========");
+        m_listResults.AddString(L"");
+
+        // 1. Вызов хранимой процедуры SP_GET_USER_STATS для получения общей статистики
+        {
+            CRecordset rsStats(&db);
+            rsStats.Open(CRecordset::forwardOnly,
+                _T("SELECT TOTAL_CHECKS, TOTAL_FRAGMENTS FROM SP_GET_USER_STATS(1)"));
+
+            if (!rsStats.IsEOF()) {
+                CString strTotalChecks, strTotalFrags;
+                rsStats.GetFieldValue((short)0, strTotalChecks);
+                rsStats.GetFieldValue((short)1, strTotalFrags);
+
+                m_listResults.AddString(L"Сводная статистика (процедура SP_GET_USER_STATS):");
+
+                CString line;
+                line.Format(L"  Всего выполнено проверок: %s", (LPCTSTR)strTotalChecks);
+                m_listResults.AddString(line);
+                line.Format(L"  Всего обнаружено фрагментов: %s", (LPCTSTR)strTotalFrags);
+                m_listResults.AddString(line);
+            }
+            rsStats.Close();
+        }
+
+        m_listResults.AddString(L"");
+        m_listResults.AddString(L"------------------------------------------------");
+        m_listResults.AddString(L"Последние сохранённые проверки:");
+        m_listResults.AddString(L"");
+
+        // 2. Выборка истории проверок с объединением таблиц checks и documents
+        CRecordset rsHist(&db);
+        rsHist.Open(CRecordset::forwardOnly,
+            _T("SELECT FIRST 20 c.id_check, c.check_date, c.fragments_count, c.verdict, d.title ")
+            _T("FROM checks c LEFT JOIN documents d ON c.document_id = d.id_document ")
+            _T("ORDER BY c.id_check DESC"));
+
+        int rowNum = 1;
+        while (!rsHist.IsEOF()) {
+            CString strId, strDate, strCount, strVerdict, strTitle;
+            rsHist.GetFieldValue((short)0, strId);
+            rsHist.GetFieldValue((short)1, strDate);
+            rsHist.GetFieldValue((short)2, strCount);
+            rsHist.GetFieldValue((short)3, strVerdict);
+            rsHist.GetFieldValue((short)4, strTitle);
+
+            strVerdict.Trim();
+            strTitle.Trim();
+
+            if (strDate.GetLength() >= 16) {
+                strDate = strDate.Left(16);
+            }
+
+            CString line1, line2;
+            line1.Format(L"%d. Проверка #%s (%s) — %s",
+                rowNum++, (LPCTSTR)strId, (LPCTSTR)strDate, (LPCTSTR)strTitle);
+            line2.Format(L"    Найдено конфид. фрагментов: %s  |  Статус: %s",
+                (LPCTSTR)strCount, (LPCTSTR)strVerdict);
+
+            m_listResults.AddString(line1);
+            m_listResults.AddString(line2);
+            m_listResults.AddString(L"");
+
+            rsHist.MoveNext();
+        }
+
+        rsHist.Close();
+
+        if (rowNum == 1) {
+            m_listResults.AddString(L"История проверок в базе данных пока пуста.");
+        }
+
+        db.Close();
+    }
+    catch (CDBException* e) {
+        MessageBox(e->m_strError, L"Ошибка при загрузке истории из БД", MB_OK | MB_ICONERROR);
+        e->Delete();
+    }
+}
 
