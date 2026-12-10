@@ -7,11 +7,18 @@
 #include "Detector.h"
 
 // Диалоговое окно CConfidentialDetectorDlg
-class CConfidentialDetectorDlg : public CDialogEx
+	class CConfidentialDetectorDlg : public CDialogEx
 {
-// Создание
 public:
 	CConfidentialDetectorDlg(CWnd* pParent = nullptr);	// стандартный конструктор
+
+	int m_currentUserId = 2;
+	CString m_currentUserRole = L"analyst";
+	CString m_currentUserName = L"Пользователь";
+
+// Создание
+public:
+		// стандартный конструктор
 
 // Данные диалогового окна
 #ifdef AFX_DESIGN_TIME

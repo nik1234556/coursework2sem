@@ -183,6 +183,7 @@
     </ResourceCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClInclude Include="CLoginDlg.h" />
     <ClInclude Include="ConfidentialDetector.h" />
     <ClInclude Include="ConfidentialDetectorDlg.h" />
     <ClInclude Include="Detector.h" />
@@ -192,6 +193,7 @@
     <ClInclude Include="targetver.h" />
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="CLoginDlg.cpp" />
     <ClCompile Include="ConfidentialDetector.cpp" />
     <ClCompile Include="ConfidentialDetectorDlg.cpp" />
     <ClCompile Include="Detector.cpp" />

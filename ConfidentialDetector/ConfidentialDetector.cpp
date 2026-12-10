@@ -6,7 +6,7 @@
 #include "framework.h"
 #include "ConfidentialDetector.h"
 #include "ConfidentialDetectorDlg.h"
-
+#include "CLoginDlg.h"
 #ifdef _DEBUG
 #define new DEBUG_NEW
 #endif
@@ -70,8 +70,18 @@ BOOL CConfidentialDetectorApp::InitInstance()
 	// TODO: следует изменить эту строку на что-нибудь подходящее,
 	// например на название организации
 	SetRegistryKey(_T("Локальные приложения, созданные с помощью мастера приложений"));
+	CLoginDlg loginDlg;
+	if (loginDlg.DoModal() != IDOK)
+	{
+		return FALSE;
+	}
 
 	CConfidentialDetectorDlg dlg;
+	dlg.m_currentUserId = loginDlg.m_userId;
+	dlg.m_currentUserRole = loginDlg.m_userRole;
+	dlg.m_currentUserName = loginDlg.m_userFullName;
+
+	
 	m_pMainWnd = &dlg;
 	INT_PTR nResponse = dlg.DoModal();
 	if (nResponse == IDOK)
