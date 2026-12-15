@@ -54,6 +54,7 @@ void CConfidentialDetectorDlg::DoDataExchange(CDataExchange* pDX)
 
 BEGIN_MESSAGE_MAP(CConfidentialDetectorDlg, CDialogEx)
     ON_WM_SYSCOMMAND()
+    ON_EN_CHANGE(IDC_EDIT1, &CConfidentialDetectorDlg::OnEnChangeEdit1)
     ON_WM_PAINT()
     ON_WM_QUERYDRAGICON()
     ON_BN_CLICKED(IDC_BUTTON1, &CConfidentialDetectorDlg::OnBnClickedButton1)
@@ -86,20 +87,6 @@ BOOL CConfidentialDetectorDlg::OnInitDialog()
         (LPCTSTR)m_currentUserName,
         isAdmin ? L"АДМИНИСТРАТОР" : L"ПОЛЬЗОВАТЕЛЬ");
     SetWindowText(winTitle);
-
-    // Фиксация входа пользователя в журнале аудита БД
-    try {
-        CDatabase db;
-        db.OpenEx(_T("DSN=ConfDB_DSN;UID=SYSDBA;PWD=123;"), CDatabase::noOdbcDialog);
-        CString sqlAudit;
-        sqlAudit.Format(_T("INSERT INTO audit_log (user_id, action_type, action_date, details) VALUES (%d, 'USER_LOGIN', CURRENT_TIMESTAMP, 'Вход в систему с ролью: %s')"),
-            m_currentUserId, (LPCTSTR)m_currentUserRole);
-        db.ExecuteSQL(sqlAudit);
-        db.Close();
-    }
-    catch (CDBException* e) {
-        e->Delete();
-    }
 
     return TRUE;
 }
@@ -147,6 +134,7 @@ void CConfidentialDetectorDlg::OnBnClickedButton1()
     CString strText;
     m_editText.GetWindowText(strText);
 
+    m_lastMatches.clear();
     if (strText.IsEmpty())
     {
         MessageBox(L"Введите текст для анализа!", L"Предупреждение", MB_OK | MB_ICONWARNING);
@@ -162,12 +150,11 @@ void CConfidentialDetectorDlg::OnBnClickedButton1()
     // 2. Поиск по регулярным выражениям из таблицы TEMPLATES в РЕД БД
     int dbTemplateCount = 0;
     try {
-        CDatabase db;
-        db.OpenEx(_T("DSN=ConfDB_DSN;UID=SYSDBA;PWD=123;"), CDatabase::noOdbcDialog);
+        CDatabase& db = *m_db;
 
         CRecordset rs(&db);
         rs.Open(CRecordset::forwardOnly,
-            _T("SELECT id_template, name, CAST(content AS VARCHAR(500)) FROM TEMPLATES"));
+            _T("SELECT id_template, name, CAST(content AS VARCHAR(500)) FROM V_CONF_TEMPLATES"));
 
         std::wstring wText(strText.GetString());
 
@@ -189,6 +176,8 @@ void CConfidentialDetectorDlg::OnBnClickedButton1()
                     for (std::wsregex_iterator i = words_begin; i != words_end; ++i) {
                         std::wsmatch match = *i;
                         MatchResult dbMatch;
+                        if (!match.length()) continue;
+                        dbMatch.templateId = _ttoi(strId);
                         dbMatch.type = L"Шаблон БД: " + strName;
                         dbMatch.value = match.str().c_str();
                         dbMatch.position = static_cast<int>(match.position());
@@ -199,15 +188,17 @@ void CConfidentialDetectorDlg::OnBnClickedButton1()
                     }
                 }
                 catch (const std::regex_error&) {
+                    m_listResults.AddString(L"Пропущен некорректный шаблон БД: " + strName);
                 }
             }
             rs.MoveNext();
         }
         rs.Close();
-        db.Close();
+
     }
     catch (CDBException* e) {
         e->Delete();
+        m_listResults.AddString(L"Не удалось загрузить шаблоны БД. Проверка неполная.");
     }
 
     // 3. Отображение результатов
@@ -302,6 +293,12 @@ void CConfidentialDetectorDlg::OnBnClickedButton1()
             m_listResults.AddString(L"");
         }
 
+        for (const auto& m : m_lastMatches) {
+            if (m.templateId || m.type == L"Банковская карта" || m.type == L"Паспортные данные" || m.type == L"Номер договора") continue;
+            CString line;
+            line.Format(L"%s: %s (позиция: %d, длина: %d)", m.type.GetString(), m.value.GetString(), m.position, m.length);
+            m_listResults.AddString(line);
+        }
         CString message;
         message.Format(L"Обнаружено %d конфиденциальных фрагментов!\n\n"
             L"Карты: %d, Паспорта: %d, Договоры: %d, Шаблоны БД: %d",
@@ -317,20 +314,23 @@ void CConfidentialDetectorDlg::OnBnClickedButton2()
         L"Текстовые файлы (*.txt)|*.txt|Все файлы (*.*)|*.*||");
     if (dlg.DoModal() == IDOK) {
         CString filePath = dlg.GetPathName();
-        m_currentFileName = dlg.GetFileName();
 
-        std::ifstream file(CW2A(filePath), std::ios::binary);
+
+        std::ifstream file(filePath.GetString(), std::ios::binary);
         if (file.is_open()) {
             std::stringstream buffer;
             buffer << file.rdbuf();
             std::string content = buffer.str();
             file.close();
 
+            if (content.compare(0, 3, "\xEF\xBB\xBF") == 0) content.erase(0, 3);
             CString wContent = CA2W(content.c_str(), CP_UTF8);
             wContent.Replace(L"\r\n", L"\n");
             wContent.Replace(L"\n", L"\r\n");
 
+            OnEnChangeEdit1();
             m_editText.SetWindowTextW(wContent);
+            m_currentFileName = dlg.GetFileName();
 
             int nLength = m_editText.GetWindowTextLengthW();
             m_editText.SetSel(nLength, nLength);
@@ -349,6 +349,41 @@ void CConfidentialDetectorDlg::OnBnClickedButton3()
     m_lastMatches.clear();
     m_currentFileName.Empty();
 }
+
+// Bind the entire document as text. The database derives the author and
+// returns the check created by this transaction.
+static int SaveDocument(CDatabase& db, const CString& title, const CString& text, bool manual)
+{
+    struct Statement {
+        SQLHSTMT handle = SQL_NULL_HSTMT;
+        ~Statement() { if (handle) SQLFreeHandle(SQL_HANDLE_STMT, handle); }
+    } stmt;
+    auto check = [&](SQLRETURN rc) {
+        if (!SQL_SUCCEEDED(rc)) AfxThrowDBException(rc, &db, stmt.handle);
+    };
+    check(SQLAllocHandle(SQL_HANDLE_STMT, db.m_hdbc, &stmt.handle));
+    SQLWCHAR sql[] = L"SELECT new_check_id FROM CONF_SAVE(?, ?, ?)";
+    check(SQLPrepareW(stmt.handle, sql, SQL_NTS));
+    CString source = manual ? L"manual" : L"file";
+    SQLLEN sizes[3] = {};
+    auto bind = [&](int index, const CString& value, SQLSMALLINT type, SQLULEN width) {
+        SQLLEN& size = sizes[index-1];
+        size = SQLLEN(value.GetLength()) * sizeof(wchar_t);
+        check(SQLBindParameter(stmt.handle, index, SQL_PARAM_INPUT, SQL_C_WCHAR, type,
+            width, 0, const_cast<wchar_t*>(value.GetString()), size + sizeof(wchar_t), &size));
+    };
+    bind(1, title, SQL_WVARCHAR, 200);
+    bind(2, text, SQL_WLONGVARCHAR, text.GetLength());
+    bind(3, source, SQL_WVARCHAR, 20);
+    check(SQLExecute(stmt.handle));
+    check(SQLFetch(stmt.handle));
+    SQLINTEGER id = 0;
+    SQLLEN size = 0;
+    check(SQLGetData(stmt.handle, 1, SQL_C_SLONG, &id, sizeof(id), &size));
+    if (size == SQL_NULL_DATA || id <= 0) AfxThrowDBException(SQL_ERROR, &db, stmt.handle);
+    return id;
+}
+
 // Кнопка «Сохранить результат»
 void CConfidentialDetectorDlg::OnBnClickedButtonSave()
 {
@@ -389,7 +424,11 @@ void CConfidentialDetectorDlg::OnBnClickedButtonSave()
             fwprintf(file, L"\n=== ИСХОДНЫЙ ТЕКСТ (начало) ===\n");
             CString previewText = (strText.GetLength() > 500) ? (strText.Left(500) + L"...") : strText;
             fwprintf(file, L"%s\n", (LPCTSTR)previewText);
-            fclose(file);
+            const bool writeFailed = ferror(file) != 0;
+            if (fclose(file) != 0 || writeFailed) {
+                MessageBox(L"Не удалось полностью записать отчёт.", L"Ошибка", MB_ICONERROR);
+                return;
+            }
         }
         else {
             MessageBox(L"Не удалось создать файл!", L"Ошибка", MB_OK | MB_ICONERROR);
@@ -401,71 +440,27 @@ void CConfidentialDetectorDlg::OnBnClickedButtonSave()
         CString dbErrorText;
 
         try {
-            CDatabase db;
-            db.OpenEx(_T("DSN=ConfDB_DSN;UID=SYSDBA;PWD=123;"), CDatabase::noOdbcDialog);
+            CDatabase& db = *m_db;
 
-            CString safeContent = strText;
-            safeContent.Replace(_T("'"), _T("''"));
-            if (safeContent.GetLength() > 2000) safeContent = safeContent.Left(2000);
-
-            CString docTitle = m_currentFileName.IsEmpty() ? _T("Ручной ввод текста") : m_currentFileName;
-            docTitle.Replace(_T("'"), _T("''"));
-            if (docTitle.GetLength() > 95) docTitle = docTitle.Left(95);
-
-            CString sqlDoc;
-            sqlDoc.Format(_T("INSERT INTO documents (title, content, source, author_id) VALUES ('%s', '%s', '%s', %d)"),
-                (LPCTSTR)docTitle, (LPCTSTR)safeContent, m_currentFileName.IsEmpty() ? _T("manual") : _T("file"), m_currentUserId);
-            db.ExecuteSQL(sqlDoc);
-
-            int docId = 1;
-            {
-                CRecordset rsDoc(&db);
-                rsDoc.Open(CRecordset::forwardOnly, _T("SELECT MAX(id_document) AS MAX_ID FROM documents"));
-                if (!rsDoc.IsEOF()) {
-                    CString strDocId;
-                    rsDoc.GetFieldValue((short)0, strDocId);
-                    docId = _ttoi(strDocId);
-                }
-                rsDoc.Close();
-            }
-
-            int checkId = 1;
-            {
-                CString sqlProc;
-                sqlProc.Format(_T("SELECT NEW_CHECK_ID FROM SP_REGISTER_CHECK(%d, %d, 1.0, 'found')"), docId, m_currentUserId);
-                CRecordset rsCheck(&db);
-                rsCheck.Open(CRecordset::forwardOnly, sqlProc);
-                if (!rsCheck.IsEOF()) {
-                    CString strCheckId;
-                    rsCheck.GetFieldValue((short)0, strCheckId);
-                    checkId = _ttoi(strCheckId);
-                }
-                rsCheck.Close();
-            }
-
+            if (!db.BeginTrans()) AfxThrowDBException(SQL_ERROR, &db, SQL_NULL_HSTMT);
+            CString title = m_currentFileName.IsEmpty() ? CString(L"Ручной ввод текста") : m_currentFileName.Left(200);
+            const int checkId = SaveDocument(db, title, strText, m_currentFileName.IsEmpty());
             for (const auto& m : m_lastMatches) {
-                CString safeType = m.type;
-                CString safeValue = m.value;
-                safeType.Replace(_T("'"), _T("''"));
-                safeValue.Replace(_T("'"), _T("''"));
-                if (safeType.GetLength() > 28) safeType = safeType.Left(28);
-                if (safeValue.GetLength() > 95) safeValue = safeValue.Left(95);
-
-                CString strTemplateId = _T("NULL");
-                if (m.type.Find(L"Банковская карта") != -1) strTemplateId = _T("1");
-                else if (m.type.Find(L"Паспорт") != -1) strTemplateId = _T("2");
-                else if (m.type.Find(L"договор") != -1) strTemplateId = _T("3");
-
+                CString safeType = m.type.Left(30), safeValue = m.value.Left(100);
+                safeType.Replace(L"'", L"''");
+                safeValue.Replace(L"'", L"''");
+                CString templateId(L"NULL");
+                if (m.templateId > 0) templateId.Format(L"%d", m.templateId);
                 CString sqlFrag;
-                sqlFrag.Format(_T("INSERT INTO detected_fragments (check_id, fragment_type, frag_value, frag_position, frag_length, matched_template_id) VALUES (%d, '%s', '%s', %d, %d, %s)"),
-                    checkId, (LPCTSTR)safeType, (LPCTSTR)safeValue, m.position, m.length, (LPCTSTR)strTemplateId);
+                sqlFrag.Format(L"EXECUTE PROCEDURE CONF_FRAGMENT(%d,'%s','%s',%d,%d,%s)",
+                    checkId, safeType.GetString(), safeValue.GetString(), m.position, m.length, templateId.GetString());
                 db.ExecuteSQL(sqlFrag);
             }
-
-            db.Close();
+            if (!db.CommitTrans()) AfxThrowDBException(SQL_ERROR, &db, SQL_NULL_HSTMT);
             dbSuccess = true;
         }
         catch (CDBException* e) {
+            try { m_db->Rollback(); } catch (CDBException* rollbackError) { rollbackError->Delete(); }
             dbErrorText = e->m_strError;
             e->Delete();
         }
@@ -493,8 +488,7 @@ void CConfidentialDetectorDlg::OnBnClickedButtonHistory()
     bool isAdmin = (m_currentUserRole == L"admin");
 
     try {
-        CDatabase db;
-        db.OpenEx(_T("DSN=ConfDB_DSN;UID=SYSDBA;PWD=123;"), CDatabase::noOdbcDialog);
+        CDatabase& db = *m_db;
 
         m_listResults.AddString(isAdmin
             ? L"=== ЖУРНАЛ ПРОВЕРОК (АДМИНИСТРАТОР: ВСЕ ПОЛЬЗОВАТЕЛИ) ==="
@@ -503,15 +497,7 @@ void CConfidentialDetectorDlg::OnBnClickedButtonHistory()
 
         {
             CRecordset rsStats(&db);
-            if (isAdmin) {
-                rsStats.Open(CRecordset::forwardOnly, _T("SELECT COUNT(*), COALESCE(SUM(fragments_count), 0) FROM checks"));
-            }
-            else {
-                CString sqlUserStats;
-                sqlUserStats.Format(_T("SELECT TOTAL_CHECKS, TOTAL_FRAGMENTS FROM SP_GET_USER_STATS(%d)"), m_currentUserId);
-                rsStats.Open(CRecordset::forwardOnly, sqlUserStats);
-            }
-
+            rsStats.Open(CRecordset::forwardOnly, L"SELECT COUNT(*), COALESCE(SUM(fragments_count), 0) FROM V_CONF_HISTORY");
             if (!rsStats.IsEOF()) {
                 CString strTotalChecks, strTotalFrags;
                 rsStats.GetFieldValue((short)0, strTotalChecks);
@@ -528,7 +514,7 @@ void CConfidentialDetectorDlg::OnBnClickedButtonHistory()
             m_listResults.AddString(L"");
             m_listResults.AddString(L"Зарегистрированные пользователи системы:");
             CRecordset rsUsers(&db);
-            rsUsers.Open(CRecordset::forwardOnly, _T("SELECT id_user, username, full_name, role FROM users ORDER BY id_user"));
+            rsUsers.Open(CRecordset::forwardOnly, _T("SELECT id_user, username, full_name, role FROM V_CONF_ACCOUNTS ORDER BY id_user"));
             while (!rsUsers.IsEOF()) {
                 CString uId, uLogin, uName, uRole;
                 rsUsers.GetFieldValue((short)0, uId);
@@ -549,18 +535,8 @@ void CConfidentialDetectorDlg::OnBnClickedButtonHistory()
         m_listResults.AddString(L"----------------------------------------------------------------");
         m_listResults.AddString(L"");
 
-        CString sqlHist;
-        if (isAdmin) {
-            sqlHist = _T("SELECT FIRST 30 c.id_check, c.check_date, c.fragments_count, c.verdict, d.title, u.full_name ")
-                _T("FROM checks c LEFT JOIN documents d ON c.document_id = d.id_document ")
-                _T("LEFT JOIN users u ON c.user_id = u.id_user ORDER BY c.id_check DESC");
-        }
-        else {
-            sqlHist.Format(_T("SELECT FIRST 30 c.id_check, c.check_date, c.fragments_count, c.verdict, d.title, u.full_name ")
-                _T("FROM checks c LEFT JOIN documents d ON c.document_id = d.id_document ")
-                _T("LEFT JOIN users u ON c.user_id = u.id_user WHERE c.user_id = %d ORDER BY c.id_check DESC"), m_currentUserId);
-        }
-
+        CString sqlHist = L"SELECT FIRST 30 id_check, check_date, fragments_count, verdict, title, full_name "
+                          L"FROM V_CONF_HISTORY ORDER BY id_check DESC";
         CRecordset rsHist(&db);
         rsHist.Open(CRecordset::forwardOnly, sqlHist);
 
@@ -591,10 +567,17 @@ void CConfidentialDetectorDlg::OnBnClickedButtonHistory()
         if (rowNum == 1) {
             m_listResults.AddString(L"Для текущего пользователя сохранённых проверок пока нет.");
         }
-        db.Close();
+
     }
     catch (CDBException* e) {
         MessageBox(e->m_strError, L"Ошибка при загрузке истории из БД", MB_OK | MB_ICONERROR);
         e->Delete();
     }
+}
+
+void CConfidentialDetectorDlg::OnEnChangeEdit1()
+{
+    m_lastMatches.clear();
+    if (m_listResults.GetSafeHwnd()) m_listResults.ResetContent();
+    m_currentFileName.Empty();
 }

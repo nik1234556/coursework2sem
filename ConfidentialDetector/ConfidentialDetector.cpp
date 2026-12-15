@@ -46,6 +46,7 @@ BOOL CConfidentialDetectorApp::InitInstance()
 	}
 
 	CConfidentialDetectorDlg dlg;
+	dlg.m_db = &loginDlg.m_db;
 	dlg.m_currentUserId = loginDlg.m_userId;
 	dlg.m_currentUserRole = loginDlg.m_userRole;
 	dlg.m_currentUserName = loginDlg.m_userFullName;

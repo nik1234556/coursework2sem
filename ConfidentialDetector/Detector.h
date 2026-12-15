@@ -9,6 +9,7 @@ struct MatchResult {
     CString value;
     int position = 0;
     int length = 0;
+    int templateId = 0;
 };
 
 class CDetector {

@@ -13,7 +13,8 @@ public:
     enum { IDD = IDD_LOGIN_DIALOG };
 #endif
 
-    int m_userId = 2;
+    CDatabase m_db;
+    int m_userId = 0;
     CString m_userRole = L"analyst";
     CString m_userFullName = L"Пользователь";
 

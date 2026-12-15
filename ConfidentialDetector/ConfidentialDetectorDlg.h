@@ -12,7 +12,8 @@
 public:
 	CConfidentialDetectorDlg(CWnd* pParent = nullptr);	// стандартный конструктор
 
-	int m_currentUserId = 2;
+	CDatabase* m_db = nullptr;
+    int m_currentUserId = 0;
 	CString m_currentUserRole = L"analyst";
 	CString m_currentUserName = L"Пользователь";
 
